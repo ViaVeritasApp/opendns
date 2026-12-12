@@ -38,7 +38,7 @@ services:
       # them. Leave unset for a single instance (in-memory store). See the
       # "Multi-instance" section in the README.
       # OPENDNS_REDIS_ADDR: redis:6379
-      # OPENDNS_REDIS_PASSWORD: ""
+      # OPENDNS_REDIS_PASSWORD: ${OPENDNS_REDIS_PASSWORD:?set OPENDNS_REDIS_PASSWORD to a random string}
       # OPENDNS_REDIS_DB: "0"
 
   # Uncomment for the multi-instance setup. A/AAAA answers are stateless, so
@@ -47,4 +47,5 @@ services:
   #   image: redis:7-alpine
   #   container_name: opendns-redis
   #   restart: always
-  #   command: ["redis-server", "--save", "", "--appendonly", "no"]
+  #   # opendns refuses to start against a Redis without a password.
+  #   command: ["redis-server", "--save", "", "--appendonly", "no", "--requirepass", "${OPENDNS_REDIS_PASSWORD:?set OPENDNS_REDIS_PASSWORD}"]

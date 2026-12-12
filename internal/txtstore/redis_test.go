@@ -117,3 +117,14 @@ func TestRedisSnapshot(t *testing.T) {
 		t.Fatalf("snap[b]=%v", snap["b.test."])
 	}
 }
+
+func TestRedisGetHasItsOwnClient(t *testing.T) {
+	s := NewRedis(RedisConfig{Addr: "127.0.0.1:1"})
+	defer s.Close()
+	if s.reads == s.rdb {
+		t.Fatalf("Get shares the admin client")
+	}
+	if got := s.reads.Options().PoolSize; got != MaxConcurrentGets {
+		t.Fatalf("read pool size=%d, want %d", got, MaxConcurrentGets)
+	}
+}

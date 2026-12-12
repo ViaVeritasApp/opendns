@@ -2,6 +2,7 @@ package txtstore
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"time"
 
@@ -27,8 +28,11 @@ type RedisConfig struct {
 // RedisStore backs Store with a shared Redis: each FQDN is a sorted set, members
 // are TXT values, scores are nanosecond expiry — giving per-value expiry (a plain
 // key TTL can't) in a single-round-trip read.
+//
+// Get has a client of its own, so anonymous DNS queries can't use up the connections admin writes need.
 type RedisStore struct {
 	rdb       *redis.Client
+	reads     *redis.Client
 	prefix    string
 	opTimeout time.Duration
 	now       func() time.Time
@@ -51,6 +55,12 @@ func NewRedis(cfg RedisConfig) *RedisStore {
 			Password: cfg.Password,
 			DB:       cfg.DB,
 		}),
+		reads: redis.NewClient(&redis.Options{
+			Addr:     cfg.Addr,
+			Password: cfg.Password,
+			DB:       cfg.DB,
+			PoolSize: MaxConcurrentGets,
+		}),
 		prefix:    prefix,
 		opTimeout: to,
 		now:       time.Now,
@@ -61,11 +71,11 @@ func NewRedis(cfg RedisConfig) *RedisStore {
 func (s *RedisStore) Ping() error {
 	ctx, cancel := s.ctx()
 	defer cancel()
-	return s.rdb.Ping(ctx).Err()
+	return errors.Join(s.rdb.Ping(ctx).Err(), s.reads.Ping(ctx).Err())
 }
 
-// Close releases the connection pool.
-func (s *RedisStore) Close() error { return s.rdb.Close() }
+// Close releases the connection pools.
+func (s *RedisStore) Close() error { return errors.Join(s.rdb.Close(), s.reads.Close()) }
 
 func (s *RedisStore) ctx() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), s.opTimeout)
@@ -119,7 +129,7 @@ func (s *RedisStore) Get(fqdn string) ([]string, error) {
 	ctx, cancel := s.ctx()
 	defer cancel()
 	// Live members are those whose expiry score is strictly greater than now.
-	return s.rdb.ZRangeByScore(ctx, s.rkey(fqdn), &redis.ZRangeBy{
+	return s.reads.ZRangeByScore(ctx, s.rkey(fqdn), &redis.ZRangeBy{
 		Min: "(" + strconv.FormatInt(s.now().UnixNano(), 10),
 		Max: "+inf",
 	}).Result()

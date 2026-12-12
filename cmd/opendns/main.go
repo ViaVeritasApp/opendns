@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -39,6 +40,9 @@ func main() {
 	if cfg.AdminToken == "" {
 		log.Warn("OPENDNS_ADMIN_TOKEN is unset — admin API is unauthenticated; keep it on a private interface")
 	}
+	if cfg.RedisAddr != "" && cfg.RedisPassword == "" {
+		log.Warn("OPENDNS_REDIS_INSECURE is set: Redis has no password, so anyone who reaches it can change the challenges served")
+	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
@@ -73,11 +77,17 @@ func main() {
 
 	handler := dnssrv.New(cfg, store)
 
+	tcpListener, err := net.Listen("tcp", cfg.DNSBind)
+	if err != nil {
+		log.Error("dns tcp listen failed", "addr", cfg.DNSBind, "err", err)
+		os.Exit(1)
+	}
+
 	udp := &dns.Server{Addr: cfg.DNSBind, Net: "udp", Handler: handler}
-	tcp := &dns.Server{Addr: cfg.DNSBind, Net: "tcp", Handler: handler}
+	tcp := dnssrv.NewTCPServer(tcpListener, handler)
 	admin := &http.Server{
 		Addr:              cfg.AdminBind,
-		Handler:           adminsrv.Handler(store, cfg.AdminToken),
+		Handler:           adminsrv.Handler(store, cfg.AdminToken, cfg.AdminBind),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,
@@ -95,7 +105,7 @@ func main() {
 	})
 	g.Go(func() error {
 		log.Info("dns tcp listening", "addr", cfg.DNSBind)
-		if err := tcp.ListenAndServe(); err != nil {
+		if err := tcp.ActivateAndServe(); err != nil {
 			return err
 		}
 		return nil

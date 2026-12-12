@@ -30,6 +30,7 @@ type Config struct {
 	// multiple instances behind the same NS delegation serve them; empty = in-process.
 	RedisAddr      string
 	RedisPassword  string
+	RedisInsecure  bool // allow RedisAddr without a password
 	RedisDB        int
 	RedisKeyPrefix string // key namespace; defaults to "opendns:txt:"
 }
@@ -46,6 +47,7 @@ func Load() (Config, error) {
 
 		RedisAddr:      os.Getenv("OPENDNS_REDIS_ADDR"),
 		RedisPassword:  os.Getenv("OPENDNS_REDIS_PASSWORD"),
+		RedisInsecure:  boolenv("OPENDNS_REDIS_INSECURE"),
 		RedisKeyPrefix: getenv("OPENDNS_REDIS_PREFIX", "opendns:txt:"),
 	}
 
@@ -53,6 +55,10 @@ func Load() (Config, error) {
 	// so require a token unless the operator explicitly opts out.
 	if c.AdminToken == "" && !c.AllowNoAuth {
 		return c, fmt.Errorf("OPENDNS_ADMIN_TOKEN is required (or set OPENDNS_ADMIN_ALLOW_NO_AUTH=true to run the admin API unauthenticated on a trusted network)")
+	}
+	// Whoever can write to the Redis decides the challenges served, as the admin token does.
+	if c.RedisAddr != "" && c.RedisPassword == "" && !c.RedisInsecure {
+		return c, fmt.Errorf("OPENDNS_REDIS_PASSWORD is required with OPENDNS_REDIS_ADDR (or set OPENDNS_REDIS_INSECURE=true to use a Redis without a password)")
 	}
 
 	var err error

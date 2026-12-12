@@ -9,6 +9,9 @@ import (
 	"time"
 )
 
+// MaxConcurrentGets bounds the Get calls that anonymous DNS queries may have in flight at once.
+const MaxConcurrentGets = 64
+
 // Store is the operation set the DNS handler and admin API need. Methods return
 // an error so a remote backend can report failures; MemStore always returns nil.
 type Store interface {

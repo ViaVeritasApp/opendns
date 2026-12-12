@@ -5,7 +5,11 @@ package adminsrv
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"mime"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"strings"
 	"time"
 
@@ -20,7 +24,8 @@ type challengeBody struct {
 
 // Handler exposes the admin endpoints. When token is non-empty, /acme-challenge
 // and /debug/txt require "Authorization: Bearer <token>"; /healthz stays open for liveness probes.
-func Handler(store txtstore.Store, token string) http.Handler {
+// Without a token, challenge writes must pass notFromBrowser for addr, the admin's bind address.
+func Handler(store txtstore.Store, token, addr string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("ok\n"))
@@ -34,7 +39,7 @@ func Handler(store txtstore.Store, token string) http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(snap)
 	})))
-	mux.Handle("/acme-challenge", authed(token, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var challenge http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodPost:
 			handleSet(store, w, r)
@@ -44,8 +49,71 @@ func Handler(store txtstore.Store, token string) http.Handler {
 			w.Header().Set("Allow", "POST, DELETE")
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
-	})))
+	})
+	if token == "" {
+		challenge = notFromBrowser(addr, challenge)
+	}
+	mux.Handle("/acme-challenge", authed(token, challenge))
 	return mux
+}
+
+// notFromBrowser refuses POST and DELETE requests a web page could have made through a browser on
+// the network: a Host that isn't addr (DNS rebinding), an Origin other than that Host, or a body
+// not sent as JSON (a cross-site form, or a fetch the browser would have had to preflight).
+func notFromBrowser(addr string, h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost && r.Method != http.MethodDelete {
+			h.ServeHTTP(w, r)
+			return
+		}
+		if !hostAllowed(r.Host, addr) {
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		if origins := r.Header.Values("Origin"); len(origins) > 0 && (len(origins) > 1 || !sameOrigin(origins[0], r.Host)) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mt != "application/json" {
+			http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+// hostAllowed reports whether reqHost names the bind address addr. A bind to a loopback address
+// or to every address is also reached as localhost or by IP address, which no rebinding page can
+// send as its Host. Ports aren't compared, since a container may publish the port as another.
+func hostAllowed(reqHost, addr string) bool {
+	host := reqHost
+	if h, _, err := net.SplitHostPort(reqHost); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	bindHost, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		bindHost = addr
+	}
+	if strings.EqualFold(host, bindHost) {
+		return true
+	}
+	bind, err := netip.ParseAddr(bindHost)
+	everywhere := bindHost == "" || (err == nil && bind.IsUnspecified())
+	loopback := strings.EqualFold(bindHost, "localhost") || (err == nil && bind.IsLoopback())
+	if !everywhere && !loopback {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && (everywhere || ip.IsLoopback())
+}
+
+func sameOrigin(origin, host string) bool {
+	u, err := url.Parse(origin)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && strings.EqualFold(u.Host, host)
 }
 
 // authed runs h only for requests with a matching bearer token; empty token disables auth.

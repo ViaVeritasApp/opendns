@@ -10,15 +10,36 @@ Encrypt certificates for every clinic bridge.
 | Query | Example | Response |
 |---|---|---|
 | **A** for IPv4-encoded label | `dig 192-168-1-50.bridge123.lan.viaveritas.app A` | `192.168.1.50` |
-| **AAAA** for IPv6-encoded label | `dig 2001-db8--1.bridge123.lan.viaveritas.app AAAA` | `2001:db8::1` |
-| **TXT** for `_acme-challenge.*` | `dig _acme-challenge.bridge123.lan.viaveritas.app TXT` | values from the in-memory / Redis store |
+| **AAAA** for IPv6-encoded label | `dig fd12-3456-789a--1.bridge123.lan.viaveritas.app AAAA` | `fd12:3456:789a::1` |
+| **A** / **AAAA** for an address outside the bridge ranges | `dig 8-8-8-8.bridge123.lan.viaveritas.app A` | empty NOERROR + SOA in authority |
+| **TXT** for `_acme-challenge.*` | `dig _acme-challenge.bridge123.lan.viaveritas.app TXT` | values from the in-memory / Redis store; SERVFAIL when the store can't be read |
+| **ANY** for any in-zone name | `dig lan.viaveritas.app ANY` | one `HINFO "RFC8482" ""` record ([RFC 8482](https://www.rfc-editor.org/rfc/rfc8482)) |
 | **SOA / NS** for the zone apex | `dig lan.viaveritas.app SOA` | static from config |
 | **A** for configured NS hostnames (glue) | `dig ns1.lan.viaveritas.app A` | static from config |
-| anything else in-zone | | empty NOERROR + SOA in authority |
+| anything else in-zone, TXT for other names included | | empty NOERROR + SOA in authority |
 | anything out-of-zone | | REFUSED |
 
 Label encoding follows the [sslip.io](https://sslip.io) / [nip.io](https://nip.io) convention:
 dashes separate v4 octets or v6 groups; `--` is the `::` shorthand for v6.
+
+The bridge ranges are the addresses a bridge can have on its network: `10.0.0.0/8`,
+`172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` (Tailscale and carrier-grade NAT) and the IPv6
+unique local range `fc00::/7`. Public, loopback, link-local, multicast and unspecified addresses get
+an empty answer, so no name in the zone points at a host outside a bridge's network.
+
+### Limits
+
+Over UDP, each source prefix (a /24 for IPv4, a /56 for IPv6) gets 20 answers a second. Past that,
+every second query gets an empty reply with the TC bit set, so a resolver retries over TCP, and the
+others get no reply.
+
+Over TCP, the server holds 256 connections at once and 16 per source address; a connection from an
+address that already has 16 is closed at once. A connection closes after 10 idle seconds or 16
+queries, and each reply must be written within 2 seconds.
+
+The TXT store is read only for names that start with `_acme-challenge.`, 64 reads at once at most;
+a query past that gets SERVFAIL. Answers, empty ones included, are kept in memory for 5 seconds, so
+a challenge written through the admin API can take up to 5 seconds to be served.
 
 **Topology recap.**
 
@@ -50,20 +71,33 @@ sensible defaults.
 | `OPENDNS_GLUE` | **yes** | — | `ns.opendns.viaveritas.app.=203.0.113.10` | `host=ip` pairs (IPv4 only). The `A` record opendns returns for its nameserver host(s). Must equal the **public IP** your provider publishes for that host. In-zone NS hosts *must* have an entry. |
 | `OPENDNS_SOA_MBOX` | no | `hostmaster.curifyapp.com.` | `hostmaster.viaveritas.app.` | Responsible-person email in DNS form (first dot = `@`, so this means `hostmaster@viaveritas.app`). **Informational only — not an IP, has no effect on routing.** |
 | `OPENDNS_ADMIN_TOKEN` | **yes**¹ | — | `a1b2…` (64 hex chars) | Bearer token guarding the admin API (`POST/DELETE /acme-challenge`, `/debug/txt`). Generate with `make token`. The API repo must send this exact value. |
-| `OPENDNS_ADMIN_ALLOW_NO_AUTH` | no | `false` | `true` | Lets the admin API run without a token. Only for a fully trusted/private network — the API can mint TLS certs for the zone. |
+| `OPENDNS_ADMIN_ALLOW_NO_AUTH` | no | `false` | `true` | Lets the admin API run without a token. Only for a fully trusted, private network: the API can mint TLS certs for the zone. Challenge writes then have to pass the checks in ². |
 | `OPENDNS_DNS_BIND` | no | `:53` | `:5353` | Address the DNS listener (UDP+TCP) binds. Use a high port if you can't grant `NET_BIND_SERVICE`, then NAT to it. |
-| `OPENDNS_ADMIN_BIND` | no | `127.0.0.1:8080` | `0.0.0.0:8080` | Address the admin HTTP API binds. In Docker, bind `0.0.0.0` inside the container and publish only to the host loopback (compose does this). |
+| `OPENDNS_ADMIN_BIND` | no | `127.0.0.1:8080` | `0.0.0.0:8080` | Address the admin HTTP API binds. In Docker, bind `0.0.0.0` inside the container and publish only to the host loopback (compose does this). Without a token, it also decides the `Host` clients must send (see ²). |
 | `OPENDNS_SOA_REFRESH` | no | `3600` | `3600` | SOA `refresh`, seconds. |
 | `OPENDNS_SOA_RETRY` | no | `600` | `600` | SOA `retry`, seconds. |
 | `OPENDNS_SOA_EXPIRE` | no | `1209600` | `1209600` | SOA `expire`, seconds (14 days). |
 | `OPENDNS_SOA_MINTTL` | no | `60` | `60` | SOA minimum TTL — **also the TTL stamped on every A/AAAA/TXT/NS answer.** |
 | `OPENDNS_REDIS_ADDR` | no | — (in-memory) | `redis:6379` | `host:port` of a shared Redis for the TXT store. **Set this only when running more than one instance** (see [Multi-instance](#multi-instance-high-availability--scale)). Unset → single-instance in-memory store. |
-| `OPENDNS_REDIS_PASSWORD` | no | — | `s3cret` | Redis AUTH password, if any. |
+| `OPENDNS_REDIS_PASSWORD` | with `OPENDNS_REDIS_ADDR`³ | — | `s3cret` | Redis AUTH password. |
+| `OPENDNS_REDIS_INSECURE` | no | `false` | `true` | Allows `OPENDNS_REDIS_ADDR` without a password. Anyone who can reach that Redis can then add or remove the challenges opendns serves. |
 | `OPENDNS_REDIS_DB` | no | `0` | `0` | Redis DB index. |
 | `OPENDNS_REDIS_PREFIX` | no | `opendns:txt:` | `opendns:txt:` | Redis key namespace for TXT records. |
 
 ¹ Required unless `OPENDNS_ADMIN_ALLOW_NO_AUTH=true`. The server **fails to start** if the token is
 missing and no-auth isn't explicitly enabled (fail closed).
+
+² Without a token, `POST` and `DELETE /acme-challenge` are refused unless they are sent with
+`Content-Type: application/json` (415 otherwise), with a `Host` that names `OPENDNS_ADMIN_BIND` and
+with no `Origin` other than that host (403 otherwise). This keeps a web page open in a browser on the
+network from writing a challenge. The `Host` must be the host of `OPENDNS_ADMIN_BIND`. If that is a
+loopback address, `localhost` and any loopback address are accepted too. If it is every address
+(`0.0.0.0`, `::` or no host), `localhost` and any IP address are. The port isn't compared. A
+client that reaches the admin API under another name, such as a Docker service name or a proxy's
+hostname, needs the token. With a token these checks don't apply.
+
+³ The server **fails to start** with `OPENDNS_REDIS_ADDR` set and no password, unless
+`OPENDNS_REDIS_INSECURE=true`.
 
 ---
 
@@ -242,23 +276,28 @@ it lands on, but a validator's TXT query can hit any instance. With more than on
 default in-memory store, issuance fails intermittently.
 
 To run more than one instance, give them a **shared Redis** so the TXT store is common to all of them
-(uncomment the `redis` service in [docker-compose.yml](docker-compose.yml) and set
-`OPENDNS_REDIS_ADDR`):
+(uncomment the `redis` service in [docker-compose.yml](docker-compose.yml), set
+`OPENDNS_REDIS_ADDR`, and put `OPENDNS_REDIS_PASSWORD` in `.env`, for example from
+`openssl rand -hex 32`):
 
 | Var | Meaning |
 |---|---|
 | `OPENDNS_REDIS_ADDR` | `host:port` of the shared Redis. **Unset → in-memory store (single instance).** |
-| `OPENDNS_REDIS_PASSWORD` | optional AUTH password |
+| `OPENDNS_REDIS_PASSWORD` | AUTH password; required, so start Redis with `--requirepass` |
+| `OPENDNS_REDIS_INSECURE` | `true` to use a Redis without a password |
 | `OPENDNS_REDIS_DB` | optional DB index (default `0`) |
 | `OPENDNS_REDIS_PREFIX` | key namespace (default `opendns:txt:`) |
 
 Behaviour:
 - Records carry their TTL via Redis-native per-value expiry, so no garbage collector runs in Redis mode.
-- Redis being briefly unreachable is **non-fatal**: A/AAAA/SOA keep answering and TXT lookups resume
-  automatically once Redis recovers (the admin API returns `503` for writes while it's down). Startup
-  logs a warning rather than crashing.
-- The Redis only needs to hold short-lived challenge values — persistence can be disabled
-  (`--save '' --appendonly no`). Put it on a private network reachable by every instance.
+- Redis being briefly unreachable is **non-fatal**: A/AAAA/SOA keep answering, `_acme-challenge`
+  TXT queries get SERVFAIL, and TXT answers resume once Redis recovers (the admin API returns `503`
+  for writes while it's down). At startup an unreachable Redis is logged as a warning and opendns starts anyway.
+- DNS queries read Redis through a client of their own, 64 reads at once at most, so they never
+  take the connections the admin API's writes use.
+- The Redis only needs to hold short-lived challenge values, so persistence can be disabled
+  (`--save '' --appendonly no`). Give it a password (`--requirepass`) and put it on a private
+  network reachable by every instance.
 
 Each instance still binds `:53`; front them with the NS delegation listing multiple A records,
 anycast, or an L4 load balancer. The admin API can target any single instance (or be load-balanced)
