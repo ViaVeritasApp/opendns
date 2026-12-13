@@ -1,6 +1,8 @@
 module github.com/viaveritas/opendns
 
-go 1.25.0
+go 1.27.0
+
+toolchain go1.27.5
 
 require (
 	github.com/miekg/dns v1.1.72

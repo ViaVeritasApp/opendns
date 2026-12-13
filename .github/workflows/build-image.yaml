@@ -40,7 +40,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
-          go-version: '1.25'
+          go-version: '1.27.x'
 
       - name: Vet
         run: go vet ./...
@@ -82,6 +82,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
     env:
       OWNER_LOWER: ${{ needs.variables.outputs.OWNER_LOWER }}
       REPO_LOWER: ${{ needs.variables.outputs.REPO_LOWER }}
@@ -100,7 +101,7 @@ jobs:
           docker build -f ./Dockerfile -t "${OWNER_LOWER}/${REPO_LOWER}:${IMAGE_TAG}" .
 
       # Each push step logs in with a Docker config of its own and deletes it on exit,
-      # so no other step, and no action, ever holds a registry credential.
+      # so no other step ever holds a registry credential.
 
       # ============================================
       # GitHub Container Registry
@@ -135,15 +136,28 @@ jobs:
       # ============================================
       # GCP Artifact Registry
       # ============================================
+      # Workload Identity Federation: GitHub's OIDC token is traded for a short-lived
+      # access token of the service account, so no key is stored in the repository.
+      - name: Authenticate to Google Cloud
+        id: gcp
+        if: ${{ contains(env.DEPLOY_TO, 'gcr.io') }}
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_lifetime: 900s
+          create_credentials_file: false
+          export_environment_variables: false
+
       - name: Push to GCP Artifact Registry
         if: ${{ contains(env.DEPLOY_TO, 'gcr.io') }}
         env:
-          # A service account key (JSON) with push access to the repository.
-          REGISTRY_PASSWORD: ${{ secrets.GCP_CREDENTIALS }}
+          REGISTRY_PASSWORD: ${{ steps.gcp.outputs.access_token }}
         run: |
           export DOCKER_CONFIG="$(mktemp -d)"
           trap 'rm -rf "$DOCKER_CONFIG"' EXIT
-          echo "$REGISTRY_PASSWORD" | docker login "${GCP_REGISTRY_REGION}-docker.pkg.dev" -u _json_key --password-stdin
+          echo "$REGISTRY_PASSWORD" | docker login "${GCP_REGISTRY_REGION}-docker.pkg.dev" -u oauth2accesstoken --password-stdin
           REMOTE="${GCP_REGISTRY_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${GCP_REGISTRY_NAME}/${REPO_LOWER}:${IMAGE_TAG}"
           docker tag "${OWNER_LOWER}/${REPO_LOWER}:${IMAGE_TAG}" "${REMOTE}"
           docker push "${REMOTE}"

@@ -343,3 +343,23 @@ dig @8.8.8.8 192-168-1-50.test.lan.viaveritas.app A +short    # → 192.168.1.50
 Propagation usually completes in 1–5 minutes. If `dig +trace` still shows the parent provider
 answering for `lan.viaveritas.app` after 15 minutes, recheck the `NS` record name/content from
 [Phase 1.1](#11-dns-provider-records).
+
+---
+
+## Publishing an image
+
+A `v*.*.*` tag runs [build-image.yaml](.github/workflows/build-image.yaml): it tests, builds and
+pushes the image to every registry in the `DEPLOY_TO` repository variable (comma-separated:
+`ghcr.io`, `docker.io`, `gcr.io`), then makes a GitHub release.
+
+| Registry | Repository variables | Secrets |
+|---|---|---|
+| `ghcr.io` | none | none (the workflow's own token) |
+| `docker.io` | none | `DOCKER_USERNAME`, `DOCKER_PASSWORD` |
+| `gcr.io` (Artifact Registry) | `GCP_PROJECT_ID`, `GCP_REGISTRY_REGION`, `GCP_REGISTRY_NAME`, `GCP_WIF_PROVIDER`, `GCP_SERVICE_ACCOUNT` | none |
+
+Artifact Registry is reached through Workload Identity Federation: GitHub's OIDC token is traded
+for an access token of `GCP_SERVICE_ACCOUNT` that lasts 15 minutes, and no key is stored in
+GitHub. The service account needs push access to the repository, and this repository needs
+`roles/iam.workloadIdentityUser` on it for the provider's
+`principalSet://…/attribute.repository/<owner>/opendns`.
