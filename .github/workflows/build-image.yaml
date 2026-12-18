@@ -1,10 +1,8 @@
-name: Build & Publish Image
+name: Build & publish
 
 on:
   push:
-    tags:
-      - 'v*.*.*'
-  workflow_dispatch:
+    tags: ['v*.*.*']
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -14,18 +12,10 @@ permissions:
   contents: read
 
 env:
-  # Comma-separated list of registries to push to. Leave empty to build only.
-  # - ghcr.io:   GitHub Container Registry
-  # - docker.io: Docker Hub
-  # - gcr.io:    Google Cloud Artifact Registry
-  DEPLOY_TO: ${{ vars.DEPLOY_TO }}
-  REPO_OWNER: ${{ github.repository_owner }}
-  REPO_NAME: ${{ github.event.repository.name }}
-
-  # GCP Artifact Registry
-  GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
-  GCP_REGISTRY_REGION: ${{ vars.GCP_REGISTRY_REGION }}
-  GCP_REGISTRY_NAME: ${{ vars.GCP_REGISTRY_NAME }}
+  PROJECT_ID: viaveritas
+  REGION: europe-west3
+  AR_REPO: global
+  IMAGE: opendns
 
 jobs:
   test:
@@ -50,127 +40,67 @@ jobs:
       - name: Run tests
         run: go test -race ./...
 
-  variables:
-    name: Setup variables
-    runs-on: ubuntu-latest
-    outputs:
-      OWNER_LOWER: ${{ steps.owner_lower.outputs.OWNER_LOWER }}
-      REPO_LOWER: ${{ steps.repo_lower.outputs.REPO_LOWER }}
-      IMAGE_TAG: ${{ steps.tag.outputs.IMAGE_TAG }}
-    steps:
-      - id: owner_lower
-        name: Convert repository owner to lowercase
-        run: echo "OWNER_LOWER=$(echo '${{ env.REPO_OWNER }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
-
-      - id: repo_lower
-        name: Convert repository name to lowercase
-        run: echo "REPO_LOWER=$(echo '${{ env.REPO_NAME }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
-
-      - id: tag
-        name: Retrieve current tag or branch
-        run: |
-          if [[ "${{ github.ref }}" == refs/heads/* ]]; then
-            echo "IMAGE_TAG=${GITHUB_REF#refs/heads/}" >> "$GITHUB_OUTPUT"
-          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            echo "IMAGE_TAG=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
-          fi
-
   build:
-    name: Build & push docker image
-    needs: [variables, test]
+    name: Build & push
+    needs: [test]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
-      packages: write
-      id-token: write
-    env:
-      OWNER_LOWER: ${{ needs.variables.outputs.OWNER_LOWER }}
-      REPO_LOWER: ${{ needs.variables.outputs.REPO_LOWER }}
-      IMAGE_TAG: ${{ needs.variables.outputs.IMAGE_TAG }}
+      id-token: write          # required for Workload Identity Federation
     steps:
-      - name: Checkout code
+      - name: Check out code
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-
-      - name: Build Docker image
+      # The tag as it was pushed: the cluster's ImagePolicy takes the newest `vX.Y.Z`.
+      - id: tag
+        name: Derive image tag
         run: |
-          docker build -f ./Dockerfile -t "${OWNER_LOWER}/${REPO_LOWER}:${IMAGE_TAG}" .
+          TAG="${GITHUB_REF#refs/tags/}"
+          echo "TAG=$TAG" >> "$GITHUB_OUTPUT"
+          echo "IMAGE_URL=${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${IMAGE}:${TAG}" >> "$GITHUB_OUTPUT"
 
-      # Each push step logs in with a Docker config of its own and deletes it on exit,
-      # so no other step ever holds a registry credential.
-
-      # ============================================
-      # GitHub Container Registry
-      # ============================================
-      - name: Push to GitHub Container Registry
-        if: ${{ contains(env.DEPLOY_TO, 'ghcr.io') }}
-        env:
-          REGISTRY_USER: ${{ github.repository_owner }}
-          REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          export DOCKER_CONFIG="$(mktemp -d)"
-          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
-          echo "$REGISTRY_PASSWORD" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
-          docker tag "${OWNER_LOWER}/${REPO_LOWER}:${IMAGE_TAG}" "ghcr.io/${OWNER_LOWER}/${REPO_LOWER}:${IMAGE_TAG}"
-          docker push "ghcr.io/${OWNER_LOWER}/${REPO_LOWER}:${IMAGE_TAG}"
-
-      # ============================================
-      # Docker Hub
-      # ============================================
-      - name: Push to Docker Hub
-        if: ${{ contains(env.DEPLOY_TO, 'docker.io') }}
-        env:
-          REGISTRY_USER: ${{ secrets.DOCKER_USERNAME }}
-          REGISTRY_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
-        run: |
-          export DOCKER_CONFIG="$(mktemp -d)"
-          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
-          echo "$REGISTRY_PASSWORD" | docker login docker.io -u "$REGISTRY_USER" --password-stdin
-          docker tag "${OWNER_LOWER}/${REPO_LOWER}:${IMAGE_TAG}" "docker.io/${OWNER_LOWER}/${REPO_LOWER}:${IMAGE_TAG}"
-          docker push "docker.io/${OWNER_LOWER}/${REPO_LOWER}:${IMAGE_TAG}"
-
-      # ============================================
-      # GCP Artifact Registry
-      # ============================================
-      # Workload Identity Federation: GitHub's OIDC token is traded for a short-lived
-      # access token of the service account, so no key is stored in the repository.
-      - name: Authenticate to Google Cloud
-        id: gcp
-        if: ${{ contains(env.DEPLOY_TO, 'gcr.io') }}
+      - id: gcp
+        name: Authenticate to Google Cloud
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
+          # Repository variable: it carries the GCP project *number*, which cannot
+          # be written literally here. Unset, it expands to an empty string and the
+          # action fails asking for "workload_identity_provider" without naming the variable.
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
-          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          service_account: github-actions@viaveritas.iam.gserviceaccount.com
           token_format: access_token
           access_token_lifetime: 900s
           create_credentials_file: false
           export_environment_variables: false
 
-      - name: Push to GCP Artifact Registry
-        if: ${{ contains(env.DEPLOY_TO, 'gcr.io') }}
+      # A Docker config of its own, deleted on exit, so no other step holds the registry credential.
+      - name: Build and push
         env:
           REGISTRY_PASSWORD: ${{ steps.gcp.outputs.access_token }}
+          IMAGE_URL: ${{ steps.tag.outputs.IMAGE_URL }}
         run: |
           export DOCKER_CONFIG="$(mktemp -d)"
           trap 'rm -rf "$DOCKER_CONFIG"' EXIT
-          echo "$REGISTRY_PASSWORD" | docker login "${GCP_REGISTRY_REGION}-docker.pkg.dev" -u oauth2accesstoken --password-stdin
-          REMOTE="${GCP_REGISTRY_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${GCP_REGISTRY_NAME}/${REPO_LOWER}:${IMAGE_TAG}"
-          docker tag "${OWNER_LOWER}/${REPO_LOWER}:${IMAGE_TAG}" "${REMOTE}"
-          docker push "${REMOTE}"
+          echo "$REGISTRY_PASSWORD" | docker login "${REGION}-docker.pkg.dev" -u oauth2accesstoken --password-stdin
+          docker build -f ./Dockerfile -t "$IMAGE_URL" .
+          docker push "$IMAGE_URL"
+
+      - name: Summary
+        run: |
+          echo "Pushed \`${{ steps.tag.outputs.IMAGE_URL }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Flux's image automation picks it up on its next scan (10m)." >> "$GITHUB_STEP_SUMMARY"
 
   release:
     name: Create release
-    needs: [variables, build]
+    needs: [build]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
     steps:
-      - name: Checkout code
+      - name: Check out code
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
@@ -179,5 +109,5 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ github.ref_name }}
-          name: Release ${{ needs.variables.outputs.IMAGE_TAG }}
+          name: Release ${{ github.ref_name }}
           generate_release_notes: true

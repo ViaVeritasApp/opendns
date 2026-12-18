@@ -349,17 +349,16 @@ answering for `lan.viaveritas.app` after 15 minutes, recheck the `NS` record nam
 ## Publishing an image
 
 A `v*.*.*` tag runs [build-image.yaml](.github/workflows/build-image.yaml): it tests, builds and
-pushes the image to every registry in the `DEPLOY_TO` repository variable (comma-separated:
-`ghcr.io`, `docker.io`, `gcr.io`), then makes a GitHub release.
+pushes `europe-west3-docker.pkg.dev/viaveritas/global/opendns:<tag>`, then makes a GitHub release.
+The project, region, repository and service account are written in the workflow; the one repository
+variable is `GCP_WIF_PROVIDER`, the provider's full name, which carries the project number:
 
-| Registry | Repository variables | Secrets |
-|---|---|---|
-| `ghcr.io` | none | none (the workflow's own token) |
-| `docker.io` | none | `DOCKER_USERNAME`, `DOCKER_PASSWORD` |
-| `gcr.io` (Artifact Registry) | `GCP_PROJECT_ID`, `GCP_REGISTRY_REGION`, `GCP_REGISTRY_NAME`, `GCP_WIF_PROVIDER`, `GCP_SERVICE_ACCOUNT` | none |
+```sh
+gcloud iam workload-identity-pools providers list --workload-identity-pool=github --location=global --format='value(name)'
+```
 
 Artifact Registry is reached through Workload Identity Federation: GitHub's OIDC token is traded
-for an access token of `GCP_SERVICE_ACCOUNT` that lasts 15 minutes, and no key is stored in
-GitHub. The service account needs push access to the repository, and this repository needs
-`roles/iam.workloadIdentityUser` on it for the provider's
-`principalSet://…/attribute.repository/<owner>/opendns`.
+for an access token of `github-actions@viaveritas.iam.gserviceaccount.com` that lasts 15 minutes,
+and no key is stored in GitHub. The service account needs push access to the repository, and this
+repository needs `roles/iam.workloadIdentityUser` on it for the provider's
+`principalSet://…/attribute.repository/ViaVeritasApp/opendns`.
