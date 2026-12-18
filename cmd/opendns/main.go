@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ViaVeritasApp/gokit/logx"
 	"github.com/miekg/dns"
 	"golang.org/x/sync/errgroup"
 
@@ -21,13 +22,31 @@ import (
 )
 
 func main() {
-	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	// JSON on stdout, and the same records posted to the log intake (LOKI_URL) under service=opendns.
+	level, err := logx.ParseLevel(envOr("LOG_LEVEL", "info"))
+	if err != nil {
+		level = slog.LevelInfo
+	}
+	logger := logx.New(logx.Options{
+		Service:     "opendns",
+		Environment: os.Getenv("ENVIRONMENT"),
+		Pod:         envOr("K8S_POD", hostname()),
+		Level:       level,
+		IntakeURL:   os.Getenv("LOKI_URL"),
+	})
+	log := logger.Logger
 	slog.SetDefault(log)
+	exit := func(code int) {
+		ctx, c := context.WithTimeout(context.Background(), 5*time.Second)
+		defer c()
+		_ = logger.Close(ctx)
+		os.Exit(code)
+	}
 
 	cfg, err := config.Load()
 	if err != nil {
 		log.Error("config load failed", "err", err)
-		os.Exit(2)
+		exit(2)
 	}
 	log.Info("starting opendns",
 		"zone", cfg.Zone,
@@ -80,7 +99,7 @@ func main() {
 	tcpListener, err := net.Listen("tcp", cfg.DNSBind)
 	if err != nil {
 		log.Error("dns tcp listen failed", "addr", cfg.DNSBind, "err", err)
-		os.Exit(1)
+		exit(1)
 	}
 
 	udp := &dns.Server{Addr: cfg.DNSBind, Net: "udp", Handler: handler}
@@ -132,9 +151,22 @@ func main() {
 
 	if err := g.Wait(); err != nil && !errors.Is(err, context.Canceled) {
 		log.Error("server exited with error", "err", err)
-		os.Exit(1)
+		exit(1)
 	}
 	log.Info("shutdown complete")
+	exit(0)
+}
+
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func hostname() string {
+	h, _ := os.Hostname()
+	return h
 }
 
 func storeKind(redisAddr string) string {
