@@ -5,7 +5,7 @@ go 1.27.0
 toolchain go1.27.5
 
 require (
-	github.com/ViaVeritasApp/gokit v0.1.0
+	github.com/ViaVeritasApp/gokit v0.3.0
 	github.com/miekg/dns v1.1.72
 	github.com/redis/go-redis/v9 v9.24.1
 	golang.org/x/net v0.48.0
